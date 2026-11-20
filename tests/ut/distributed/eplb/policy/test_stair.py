@@ -201,6 +201,74 @@ class TestStairLoadStatistics(unittest.TestCase):
 
         self.assertIsNone(result)
 
+    def test_impact_floor_default_admits_every_layer(self):
+        imbalance = StairEplbPolicy.gated_layer_imbalance(
+            np.array([[10.0, 10.0]]),
+            np.ones(1, dtype=np.int64),
+            np.array([[0], [1]]),
+            None,
+            StairConfig(),
+        )
+
+        self.assertIsNotNone(imbalance)
+        self.assertEqual(imbalance.mean_ratio, 1.0)
+
+    def test_impact_floor_rejects_layer_without_anchor(self):
+        # 1.1 is below the floor's 1/0.8 = 1.25, so even the first window, which
+        # the no-anchor rule would otherwise always plan, is skipped.
+        for anchor in (None, np.nan):
+            with self.subTest(anchor=anchor):
+                result = StairEplbPolicy.gated_layer_imbalance(
+                    np.array([[11.0, 9.0]]),
+                    np.ones(1, dtype=np.int64),
+                    np.array([[0], [1]]),
+                    anchor,
+                    StairConfig(impact_balance_threshold=0.8),
+                )
+
+                self.assertIsNone(result)
+
+    def test_impact_floor_rejects_layer_the_hysteresis_would_plan(self):
+        # Balance 1/1.2 = 0.833 fires the absolute (0.90) and relative thresholds,
+        # but sits above the 0.8 floor.
+        result = StairEplbPolicy.gated_layer_imbalance(
+            np.array([[3.0, 2.0]]),
+            np.ones(1, dtype=np.int64),
+            np.array([[0], [1]]),
+            1.0,
+            StairConfig(impact_balance_threshold=0.8),
+        )
+
+        self.assertIsNone(result)
+
+    def test_impact_floor_keeps_hysteresis_above_it(self):
+        # Ratio 1.5 clears the floor, but against a 1.5 anchor neither balance
+        # threshold fires: the floor is AND-ed with the hysteresis, not a bypass.
+        load = np.array([[3.0, 1.0]])
+        counts = np.ones(1, dtype=np.int64)
+        placement = np.array([[0], [1]])
+        config = StairConfig(impact_balance_threshold=0.8, absolute_balance_threshold=0.5)
+
+        self.assertIsNone(StairEplbPolicy.gated_layer_imbalance(load, counts, placement, 1.5, config))
+        imbalance = StairEplbPolicy.gated_layer_imbalance(load, counts, placement, 1.2, config)
+        self.assertIsNotNone(imbalance)
+        self.assertEqual(imbalance.mean_ratio, 1.5)
+
+    def test_impact_floor_leaves_layers_below_it_unplanned(self):
+        current = np.array([[[0], [1]], [[0], [1]]])
+        plan = StairEplbPolicy.plan_rebalance(
+            np.array([[[11.0, 9.0], [4.0, 1.0]]]),
+            current,
+            np.full(2, np.nan),
+            np.zeros(2, dtype=np.int64),
+            StairConfig(impact_balance_threshold=0.8),
+            sample_counts=np.ones(1, dtype=np.int64),
+        )
+
+        np.testing.assert_array_equal(plan.rank_expert_ids[0], current[0])
+        self.assertTrue(np.isnan(plan.predicted_mean_ratios[0]))
+        np.testing.assert_allclose(plan.imbalance_ratios[:, 0], [1.1, 1.6])
+
     def test_replica_search_is_bounded_and_deterministic(self):
         kwargs = dict(
             num_stages=3,

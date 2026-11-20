@@ -219,6 +219,14 @@ class StairConfig:
             after each search stage.
         placement_search_backtrack_limit: Maximum feasible-branch reversals
             while constrained LPT places one candidate. Zero disables them.
+        impact_balance_threshold: Impact floor. A layer is considered for
+            rebalancing only when its current balance is at or below this value,
+            in addition to the hysteresis thresholds above and including before
+            its first commit. One (the default) admits every layer. The balance
+            thresholds ask whether placement can be improved; this asks whether
+            the imbalance is large enough to cost latency on this deployment, so
+            set it from a latency calibration of the model, hardware and traffic
+            mix rather than from balance alone.
     """
 
     load_window_bins: int = 64
@@ -231,6 +239,7 @@ class StairConfig:
     replica_search_radius: int = 8
     replica_search_beam_size: int = 64
     placement_search_backtrack_limit: int = 32
+    impact_balance_threshold: float = 1.0
 
     @property
     def z_score(self) -> float:
@@ -253,6 +262,8 @@ class StairConfig:
             value = getattr(self, name)
             if not math.isfinite(value) or not 0 < value <= 1:
                 raise ValueError(f"stair_config.{name} must be between zero and one")
+        if not math.isfinite(self.impact_balance_threshold) or not 0 < self.impact_balance_threshold <= 1:
+            raise ValueError("stair_config.impact_balance_threshold must be between zero and one")
         if self.rank_transfer_limit != -1 and self.rank_transfer_limit < 1:
             raise ValueError("stair_config.rank_transfer_limit must be -1 or positive")
         if self.cross_node_transfer_limit < -1:

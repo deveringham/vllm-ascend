@@ -16,10 +16,13 @@ import numpy as np
 import torch
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.logger import init_logger
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
+
+logger = init_logger(__name__)
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
 _PLANNER_THREAD_ENV = {
@@ -273,7 +276,30 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if plan.imbalance_ratios is None:
             raise RuntimeError("STAIR planner returned no imbalance summary")
         target.predicted_imbalance_summary = tuple(np.mean(plan.imbalance_ratios, axis=0).tolist())
+        if cpu_group.rank() == 0:
+            self._log_rebalance(plan, current_placement)
         return target
+
+    def _log_rebalance(self, plan: StairPlan, current_placement: np.ndarray) -> None:
+        """One INFO line per rebalance: what STAIR planned, in its own units."""
+        current_ratios = plan.imbalance_ratios[:, 0]
+        planned = ~np.isnan(plan.predicted_mean_ratios)
+        changed = np.any(plan.rank_expert_ids != current_placement, axis=(1, 2))
+        below_floor = 1.0 / current_ratios > self.config.impact_balance_threshold
+        logger.info(
+            "STAIR rebalance: %d/%d layers planned, %d changed, %d below impact floor "
+            "(impact_balance_threshold %.4f); current mean ratio avg %.4f min %.4f max %.4f; "
+            "predicted mean ratio avg %.4f",
+            int(planned.sum()),
+            len(current_ratios),
+            int(changed.sum()),
+            int(below_floor.sum()),
+            self.config.impact_balance_threshold,
+            float(current_ratios.mean()),
+            float(current_ratios.min()),
+            float(current_ratios.max()),
+            float(np.mean(np.where(planned, plan.imbalance_ratios[:, 2], current_ratios))),
+        )
 
     @staticmethod
     def _load_bin_boundaries(num_samples: int, max_bins: int) -> tuple[np.ndarray, np.ndarray]:
@@ -417,6 +443,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if current_imbalance is None:
             current_imbalance = cls.placement_imbalance(values, sample_counts, current_rank_expert_ids)
         if not np.any(values):
+            return None
+        # Impact floor: a layer more balanced than the calibrated
+        # impact threshold is not planned, whatever the hysteresis says and
+        # whether or not it has an anchor yet. 1.0 admits every layer.
+        if 1.0 / current_imbalance.mean_ratio > config.impact_balance_threshold:
             return None
         if last_committed_mean_ratio is None or np.isnan(last_committed_mean_ratio):
             return current_imbalance
